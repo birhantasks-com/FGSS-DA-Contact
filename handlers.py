@@ -28,6 +28,7 @@ from keyboards import (
 logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 5
+MAX_CAPTION_LEN = 1024
 
 STATUS_TITLES = {
     "new": "💬 New Messages",
@@ -145,6 +146,57 @@ def _build_user_page_payload(user_id: int, bucket: str, page: int = 1):
     return "\n".join(lines), inline_kb
 
 
+async def _send_request_detail(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    row,
+    include_user: bool,
+    reply_markup=None,
+):
+    card_text = _format_request_card(row, include_user=include_user)
+    if row["photo_file_id"]:
+        try:
+            await context.bot.send_photo(
+                chat_id=chat_id,
+                photo=row["photo_file_id"],
+                caption=card_text[:MAX_CAPTION_LEN],
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+            )
+            return
+        except Exception as exc:
+            logger.warning(
+                "send_photo failed for request #%s, falling back to text: %s",
+                row["id"],
+                exc,
+            )
+            card_text = f"{card_text}\n<i>(Photo could not be loaded)</i>"
+
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=card_text,
+        reply_markup=reply_markup,
+        parse_mode="HTML",
+    )
+
+
+async def _edit_request_message(query, text: str, reply_markup=None):
+    if not query.message:
+        return
+    if query.message.photo:
+        await query.edit_message_caption(
+            caption=text[:MAX_CAPTION_LEN],
+            reply_markup=reply_markup,
+            parse_mode="HTML",
+        )
+    else:
+        await query.edit_message_text(
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode="HTML",
+        )
+
+
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user or not update.message:
@@ -198,6 +250,8 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
     if not query or not query.data or not user:
         return
 
+    logger.info("Callback from user=%s: %s", user.id, query.data)
+
     try:
         parts = query.data.split(":")
 
@@ -237,24 +291,15 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
                     return
 
                 row = rows[slot_num - 1]
-                card_text = _format_request_card(row, include_user=False)
                 target_chat_id = query.message.chat_id if query.message else user.id
-
                 await query.answer(f"Opening #{row['id']}...")
-
-                if row["photo_file_id"]:
-                    await context.bot.send_photo(
-                        chat_id=target_chat_id,
-                        photo=row["photo_file_id"],
-                        caption=card_text,
-                        parse_mode="HTML",
-                    )
-                else:
-                    await context.bot.send_message(
-                        chat_id=target_chat_id,
-                        text=card_text,
-                        parse_mode="HTML",
-                    )
+                await _send_request_detail(
+                    context=context,
+                    chat_id=target_chat_id,
+                    row=row,
+                    include_user=False,
+                    reply_markup=None,
+                )
                 return
 
         # --- ADMIN ONLY BELOW ---
@@ -288,27 +333,16 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
                     return
 
                 row = rows[slot_num - 1]
-                card_text = _format_request_card(row, include_user=True)
                 inline_kb = admin_request_inline_keyboard(row["id"], row["status"])
                 target_chat_id = query.message.chat_id if query.message else user.id
-
                 await query.answer(f"Opening #{row['id']}...")
-
-                if row["photo_file_id"]:
-                    await context.bot.send_photo(
-                        chat_id=target_chat_id,
-                        photo=row["photo_file_id"],
-                        caption=card_text,
-                        reply_markup=inline_kb,
-                        parse_mode="HTML",
-                    )
-                else:
-                    await context.bot.send_message(
-                        chat_id=target_chat_id,
-                        text=card_text,
-                        reply_markup=inline_kb,
-                        parse_mode="HTML",
-                    )
+                await _send_request_detail(
+                    context=context,
+                    chat_id=target_chat_id,
+                    row=row,
+                    include_user=True,
+                    reply_markup=inline_kb,
+                )
                 return
 
         # --- REQUEST ACTION CALLBACKS: req:<action>:<id> ---
@@ -329,19 +363,7 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
             new_text = _format_request_card(updated_req, include_user=True)
             new_kb = admin_request_inline_keyboard(req_id, "processing")
 
-            if query.message and query.message.photo:
-                await query.edit_message_caption(
-                    caption=new_text,
-                    reply_markup=new_kb,
-                    parse_mode="HTML",
-                )
-            elif query.message:
-                await query.edit_message_text(
-                    text=new_text,
-                    reply_markup=new_kb,
-                    parse_mode="HTML",
-                )
-
+            await _edit_request_message(query, new_text, reply_markup=new_kb)
             await query.answer("Moved to ⏳ Processing")
 
             try:
@@ -358,19 +380,7 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
             updated_req = get_request_by_id(req_id)
             new_text = _format_request_card(updated_req, include_user=True)
 
-            if query.message and query.message.photo:
-                await query.edit_message_caption(
-                    caption=new_text,
-                    reply_markup=None,
-                    parse_mode="HTML",
-                )
-            elif query.message:
-                await query.edit_message_text(
-                    text=new_text,
-                    reply_markup=None,
-                    parse_mode="HTML",
-                )
-
+            await _edit_request_message(query, new_text, reply_markup=None)
             await query.answer("Marked as ✅ Approved")
 
             try:
