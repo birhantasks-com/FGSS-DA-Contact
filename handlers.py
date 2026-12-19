@@ -9,11 +9,13 @@ from database import (
     create_profile_request,
     count_requests_by_status,
     get_requests_page,
+    get_oldest_request_by_status,
     count_user_requests_by_statuses,
     get_user_requests_page,
     get_request_by_id,
     mark_request_processing,
     approve_request,
+    reject_request,
 )
 from keyboards import (
     user_main_keyboard,
@@ -23,6 +25,7 @@ from keyboards import (
     admin_page_inline_keyboard,
     user_page_inline_keyboard,
     admin_request_inline_keyboard,
+    reject_confirm_inline_keyboard,
 )
 
 logger = logging.getLogger(__name__)
@@ -34,11 +37,13 @@ STATUS_TITLES = {
     "new": "💬 New Messages",
     "processing": "⏳ Processing Messages",
     "approved": "✅ Approved Messages",
+    "rejected": "❌ Rejected Messages"
 }
 
 USER_BUCKETS = {
     "proc": ("⏳ Processing", ["new", "processing"]),
     "app": ("✅ Approved", ["approved"]),
+    "rej": ("❌ Rejected", ["rejected"])
 }
 
 
@@ -51,33 +56,51 @@ def _esc(val: str | None) -> str:
 
 
 def _short_detail(row) -> str:
+    da_part = f" [DA ID: {_esc(row['da_id'])}]" if row["da_id"] else ""
     if row["edit_type"] == "picture":
-        return "🖼️ Profile Picture"
-    return f"👾 Name: {_esc(row['requested_name'])}"
+        return f"🖼️ Profile Picture{da_part}"
+    if row["edit_type"] == "both":
+        return f"🍶 Both (👾 {_esc(row['requested_name'])} + 🖼️ Picture){da_part}"
+    return f"👾 Name: {_esc(row['requested_name'])}{da_part}"
 
 
 def _format_request_card(row, include_user: bool = False) -> str:
-    if row["edit_type"] == "picture":
-        detail_line = "Requested Change: <b>🖼️ Profile Picture</b>"
+    da_id = row["da_id"] if "da_id" in row.keys() and row["da_id"] else "-"
+    edit_type = row["edit_type"]
+
+    if edit_type == "picture":
+        change_lines = ["Requested Change: <b>🖼️ Profile Picture</b>"]
+    elif edit_type == "both":
+        change_lines = [
+            "Requested Change: <b>🍶 Both</b>",
+            f"Requested Name: <b>👾 {_esc(row['requested_name'])}</b>",
+        ]
     else:
-        detail_line = f"Requested Name: <b>👾 {_esc(row['requested_name'])}</b>"
+        change_lines = [
+            "Requested Change: <b>👾 Name</b>",
+            f"Requested Name: <b>👾 {_esc(row['requested_name'])}</b>",
+        ]
 
     note_line = f"\nAdmin Note: {_esc(row['admin_note'])}" if row["admin_note"] else ""
-    user_line = ""
+
+    lines = [
+        f"Request #{row['id']}",
+        f"Status: <b>{_esc(row['status'].upper())}</b>",
+        f"DA ID: <code>{_esc(da_id)}</code>",
+    ]
+
     if include_user:
         uname = f"@{_esc(row['username'])}" if row["username"] else "no username"
-        user_line = (
-            f"User: {_esc(row['current_tg_name'])} ({uname}) | "
-            f"ID: <code>{row['user_id']}</code>\n"
-        )
+        lines.extend([
+            f"TG Name : {_esc(row['current_tg_name'])}",
+            f"TG Username: {_esc(uname)}",
+            f"TG ID: <code>{row['user_id']}</code>",
+        ])
 
-    return (
-        f"Request #{row['id']} | Status: <b>{_esc(row['status'].upper())}</b>\n"
-        f"{user_line}"
-        f"{detail_line}\n"
-        f"Updated: {_esc(row['updated_at'])}"
-        f"{note_line}"
-    )
+    lines.extend(change_lines)
+    lines.append(f"Updated: {_esc(row['updated_at'])}")
+
+    return "\n".join(lines) + note_line
 
 
 def _build_admin_page_payload(status: str, page: int = 1):
@@ -112,7 +135,7 @@ def _build_admin_page_payload(status: str, page: int = 1):
 
 
 def _build_user_page_payload(user_id: int, bucket: str, page: int = 1):
-    title, statuses = USER_BUCKETS.get(bucket, ("Requests", ["new", "processing"]))
+    title, statuses = USER_BUCKETS.get(bucket, ("⏳ Processing", ["new", "processing"]))
     total_count = count_user_requests_by_statuses(user_id=user_id, statuses=statuses)
     if total_count == 0:
         return f"You have no {_esc(title)} requests.", None
@@ -180,6 +203,26 @@ async def _send_request_detail(
     )
 
 
+async def _send_next_new_request(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    next_row = get_oldest_request_by_status("new")
+    if not next_row:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="No more new messages.",
+            reply_markup=admin_main_keyboard(),
+        )
+        return
+
+    inline_kb = admin_request_inline_keyboard(next_row["id"], next_row["status"])
+    await _send_request_detail(
+        context=context,
+        chat_id=chat_id,
+        row=next_row,
+        include_user=True,
+        reply_markup=inline_kb,
+    )
+
+
 async def _edit_request_message(query, text: str, reply_markup=None):
     if not query.message:
         return
@@ -208,14 +251,14 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(user.id):
         await update.message.reply_text(
             "Welcome Admin to <b>FGSS D.A Contact</b>.\n"
-            "Tap <b>💬 New Message</b> to view incoming user requests.",
+            "Tap <b>💬 New Message</b> to review incoming user requests one by one.",
             reply_markup=admin_main_keyboard(),
             parse_mode="HTML",
         )
     else:
         await update.message.reply_text(
             "Welcome to <b>FGSS D.A Contact</b>.\n"
-            "Tap <b>👨‍🎓 Edit Profile</b> to update your Picture or Name, "
+            "Tap <b>👨‍🎓 Edit Profile</b> to update your Picture, Name, or Both, "
             "or check <b>⏳ Processing</b> and <b>✅ Approved</b>.",
             reply_markup=user_main_keyboard(),
             parse_mode="HTML",
@@ -255,7 +298,7 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
     try:
         parts = query.data.split(":")
 
-        # --- USER PAGINATION CALLBACKS: upg:nav:<bucket>:<page> or upg:pick:<bucket>:<page>:<slot_num> ---
+        # --- USER PAGINATION CALLBACKS ---
         if parts[0] == "upg":
             if len(parts) == 4 and parts[1] == "nav":
                 _, _, bucket, raw_page = parts
@@ -278,7 +321,7 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
                 _, _, bucket, raw_page, raw_slot = parts
                 target_page = int(raw_page)
                 slot_num = int(raw_slot)
-                _, statuses = USER_BUCKETS.get(bucket, ("Requests", ["new", "processing"]))
+                _, statuses = USER_BUCKETS.get(bucket, ("⏳ Processing", ["new", "processing"]))
 
                 rows = get_user_requests_page(
                     user_id=user.id,
@@ -307,7 +350,7 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
             await query.answer("Admin access required.", show_alert=True)
             return
 
-        # --- ADMIN PAGINATION CALLBACKS: pg:nav:<status>:<page> or pg:pick:<status>:<page>:<slot_num> ---
+        # --- ADMIN PAGINATION CALLBACKS (for Approved list) ---
         if parts[0] == "pg":
             if len(parts) == 4 and parts[1] == "nav":
                 _, _, status, raw_page = parts
@@ -345,12 +388,89 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
                 )
                 return
 
+        # --- REJECT CONFIRMATION CALLBACKS: rej:<action>:<id> ---
+        if parts[0] == "rej" and len(parts) == 3:
+            action, raw_id = parts[1], parts[2]
+            req_id = int(raw_id)
+            target_chat_id = query.message.chat_id if query.message else user.id
+
+            if action == "cancel":
+                context.user_data.pop("reject_req_id", None)
+                context.user_data.pop("reject_reason", None)
+                context.user_data.pop("awaiting_reject_reason", None)
+                await query.answer("Rejection cancelled.")
+                if query.message:
+                    try:
+                        await query.message.delete()
+                    except Exception as exc:
+                        logger.warning("Could not delete reject review #%s: %s", query.message.message_id, exc)
+                await context.bot.send_message(
+                    chat_id=target_chat_id,
+                    text="Rejection cancelled. Returned to main menu.",
+                    reply_markup=admin_main_keyboard(),
+                )
+                return
+
+            if action == "confirm":
+                req = get_request_by_id(req_id)
+                if not req:
+                    await query.answer("Request not found.", show_alert=True)
+                    return
+
+                reason = context.user_data.get("reject_reason")
+                if not reason or context.user_data.get("reject_req_id") != req_id:
+                    reason = "No reason provided."
+
+                reject_request(req_id, admin_note=reason)
+                context.user_data.pop("reject_req_id", None)
+                context.user_data.pop("reject_reason", None)
+                context.user_data.pop("awaiting_reject_reason", None)
+
+                await query.answer("Rejected! Loading next...")
+
+                if query.message:
+                    try:
+                        await query.message.delete()
+                    except Exception as exc:
+                        logger.warning("Could not delete reject review #%s: %s", query.message.message_id, exc)
+
+                try:
+                    await context.bot.send_message(
+                        chat_id=req["user_id"],
+                        text=(
+                            f"❌ Your profile edit request <b>#{req_id}</b> has been <b>REJECTED</b>.\n"
+                            f"Reason: <b>{_esc(reason)}</b>"
+                        ),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+
+                await _send_next_new_request(context=context, chat_id=target_chat_id)
+                return
+
         # --- REQUEST ACTION CALLBACKS: req:<action>:<id> ---
         if len(parts) != 3 or parts[0] != "req":
             await query.answer()
             return
 
         action, raw_id = parts[1], parts[2]
+        target_chat_id = query.message.chat_id if query.message else user.id
+
+        if action == "back":
+            await query.answer("Returned to main menu.")
+            if query.message:
+                try:
+                    await query.message.delete()
+                except Exception as exc:
+                    logger.warning("Could not delete message #%s: %s", query.message.message_id, exc)
+            await context.bot.send_message(
+                chat_id=target_chat_id,
+                text="Returned to main menu.",
+                reply_markup=admin_main_keyboard(),
+            )
+            return
+
         req_id = int(raw_id)
         req = get_request_by_id(req_id)
         if not req:
@@ -362,26 +482,18 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
             updated_req = get_request_by_id(req_id)
             new_text = _format_request_card(updated_req, include_user=True)
             new_kb = admin_request_inline_keyboard(req_id, "processing")
-
             await _edit_request_message(query, new_text, reply_markup=new_kb)
             await query.answer("Moved to ⏳ Processing")
 
-            try:
-                await context.bot.send_message(
-                    chat_id=req["user_id"],
-                    text=f"⏳ Your profile edit request <b>#{req_id}</b> is now <b>PROCESSING</b>.",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
-
         elif action == "approve":
             approve_request(req_id)
-            updated_req = get_request_by_id(req_id)
-            new_text = _format_request_card(updated_req, include_user=True)
+            await query.answer("Approved! Loading next...")
 
-            await _edit_request_message(query, new_text, reply_markup=None)
-            await query.answer("Marked as ✅ Approved")
+            if query.message:
+                try:
+                    await query.message.delete()
+                except Exception as exc:
+                    logger.warning("Could not delete message #%s: %s", query.message.message_id, exc)
 
             try:
                 await context.bot.send_message(
@@ -391,6 +503,20 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
                 )
             except Exception:
                 pass
+
+            await _send_next_new_request(context=context, chat_id=target_chat_id)
+
+        elif action == "reject":
+            context.user_data["awaiting_reject_reason"] = True
+            context.user_data["reject_req_id"] = req_id
+            context.user_data.pop("reject_reason", None)
+            await query.answer("Enter rejection reason.")
+            await context.bot.send_message(
+                chat_id=target_chat_id,
+                text=f"Enter the reason for rejecting Request <b>#{req_id}</b>:",
+                reply_markup=cancel_keyboard(),
+                parse_mode="HTML",
+            )
 
     except Exception as exc:
         logger.exception("Error in callback_query_handler: %s", exc)
@@ -417,50 +543,121 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # --- ADMIN REPLY KEYBOARD ---
     if is_admin(user.id):
+        if context.user_data.get("awaiting_reject_reason"):
+            req_id = context.user_data.get("reject_req_id")
+            req = get_request_by_id(req_id) if req_id else None
+            if not req:
+                context.user_data.pop("awaiting_reject_reason", None)
+                context.user_data.pop("reject_req_id", None)
+                await msg.reply_text("Request not found.", reply_markup=admin_main_keyboard())
+                return
+
+            context.user_data["awaiting_reject_reason"] = False
+            context.user_data["reject_reason"] = text
+
+            da_id = req["da_id"] if "da_id" in req.keys() and req["da_id"] else "-"
+            review_text = (
+                f"⚠️ <b>Reject Review — Request #{req_id}</b>\n"
+                f"DA ID: <code>{_esc(da_id)}</code>\n"
+                f"User: {_esc(req['current_tg_name'])} (ID: <code>{req['user_id']}</code>)\n"
+                f"Reason: <b>{_esc(text)}</b>\n\n"
+                "Confirm rejection?"
+            )
+            await msg.reply_text(
+                review_text,
+                reply_markup=reject_confirm_inline_keyboard(req_id),
+                parse_mode="HTML",
+            )
+            return
+
         if text == "💬 New Message":
-            await _send_admin_page(update, status="new", page=1)
+            await _send_next_new_request(context=context, chat_id=msg.chat_id)
             return
-        if text == "⏳ Processing Message":
-            await _send_admin_page(update, status="processing", page=1)
-            return
+          
         if text == "✅ Approved Message":
             await _send_admin_page(update, status="approved", page=1)
             return
+          
+        if text == "❌ Rejected Message":
+            await _send_admin_page(update, status="rejected", page=1)
+            return
 
-    # --- USER EDIT SUB-MENU SELECTION ---
-    if text == "🖼️ Picture":
-        context.user_data["edit_step"] = "awaiting_photo"
+    # --- USER EDIT SUB-MENU SELECTION (FIRST ASK DA ID) ---
+    if text in ("🖼️ Picture", "👾 Name", "🍶 Both"):
+        edit_type_map = {
+            "🖼️ Picture": "picture",
+            "👾 Name": "name",
+            "🍶 Both": "both",
+        }
+        context.user_data.clear()
+        context.user_data["edit_step"] = "awaiting_da_id"
+        context.user_data["pending_edit_type"] = edit_type_map[text]
         await msg.reply_text(
-            "Send the <b>🖼️ Picture</b> you want for your profile:",
+            "Enter your <b>DA ID</b> (numbers only, given by Admin):",
             reply_markup=cancel_keyboard(),
             parse_mode="HTML",
         )
         return
 
-    if text == "👾 Name":
-        context.user_data["edit_step"] = "awaiting_name"
-        await msg.reply_text(
-            "Enter the new <b>👾 Name</b> you want for your profile:",
-            reply_markup=cancel_keyboard(),
-            parse_mode="HTML",
-        )
+    # --- USER AWAITING DA ID (ONLY NUMBERS) ---
+    if context.user_data.get("edit_step") == "awaiting_da_id":
+        if not text.isdigit():
+            await msg.reply_text(
+                "Please enter <b>numbers only</b> for your <b>DA ID</b>, or tap <b>❌ Cancel</b>.",
+                reply_markup=cancel_keyboard(),
+                parse_mode="HTML",
+            )
+            return
+
+        context.user_data["da_id"] = text
+        edit_type = context.user_data.get("pending_edit_type")
+
+        if edit_type == "picture":
+            context.user_data["edit_step"] = "awaiting_photo"
+            await msg.reply_text(
+                f"DA ID: <b>{_esc(text)}</b>\nNow send the <b>🖼️ Picture</b> you want for your profile:",
+                reply_markup=cancel_keyboard(),
+                parse_mode="HTML",
+            )
+        else:
+            context.user_data["edit_step"] = "awaiting_name"
+            await msg.reply_text(
+                f"DA ID: <b>{_esc(text)}</b>\nNow enter the new <b>👾 Name</b> you want for your profile:",
+                reply_markup=cancel_keyboard(),
+                parse_mode="HTML",
+            )
         return
 
     # --- USER AWAITING NAME INPUT ---
     if context.user_data.get("edit_step") == "awaiting_name":
+        da_id = context.user_data.get("da_id")
+        edit_type = context.user_data.get("pending_edit_type")
+
+        if edit_type == "both":
+            context.user_data["requested_name"] = text
+            context.user_data["edit_step"] = "awaiting_photo"
+            await msg.reply_text(
+                f"DA ID: <b>{_esc(da_id)}</b> | Name: <b>{_esc(text)}</b>\n"
+                "Now send the <b>🖼️ Picture</b> you want for your profile:",
+                reply_markup=cancel_keyboard(),
+                parse_mode="HTML",
+            )
+            return
+
         context.user_data.clear()
         req_id = create_profile_request(
             user_id=user.id,
             username=user.username,
             current_tg_name=user.full_name,
             edit_type="name",
+            da_id=da_id,
             requested_name=text,
             photo_file_id=None,
         )
         await _finalize_user_request(
             update,
             req_id=req_id,
-            summary=f"👾 Name: <b>{_esc(text)}</b>",
+            summary=f"DA ID: <b>{_esc(da_id)}</b> | 👾 Name: <b>{_esc(text)}</b>",
         )
         return
 
@@ -489,6 +686,10 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _send_user_page(update, user_id=user.id, bucket="app", page=1)
         return
 
+    if text == "❌ Rejected":
+        await _send_user_page(update, user_id=user.id, bucket="rej", page=1)
+        return
+
     await msg.reply_text(
         "Please use the keyboard buttons below.",
         reply_markup=admin_main_keyboard() if is_admin(user.id) else user_main_keyboard(),
@@ -505,27 +706,39 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if context.user_data.get("edit_step") != "awaiting_photo":
         await msg.reply_text(
-            "Tap <b>👨‍🎓 Edit Profile</b> -> <b>🖼️ Picture</b> first to submit a profile picture.",
+            "Tap <b>👨‍🎓 Edit Profile</b> -> <b>🖼️ Picture</b> (or <b>🍶 Both</b>) first.",
             reply_markup=user_main_keyboard(),
             parse_mode="HTML",
         )
         return
 
     best_photo = msg.photo[-1]
+    da_id = context.user_data.get("da_id")
+    edit_type = context.user_data.get("pending_edit_type") or "picture"
+    requested_name = context.user_data.get("requested_name") if edit_type == "both" else None
     context.user_data.clear()
 
     req_id = create_profile_request(
         user_id=user.id,
         username=user.username,
         current_tg_name=user.full_name,
-        edit_type="picture",
-        requested_name=None,
+        edit_type=edit_type,
+        da_id=da_id,
+        requested_name=requested_name,
         photo_file_id=best_photo.file_id,
     )
+    if edit_type == "both":
+        summary = (
+            f"DA ID: <b>{_esc(da_id)}</b> | <b>🍶 Both</b> "
+            f"(👾 <b>{_esc(requested_name)}</b> + 🖼️ Picture)"
+        )
+    else:
+        summary = f"DA ID: <b>{_esc(da_id)}</b> | <b>🖼️ Profile Picture</b>"
+
     await _finalize_user_request(
         update,
         req_id=req_id,
-        summary="<b>🖼️ Profile Picture</b>",
+        summary=summary,
     )
 
 
@@ -537,7 +750,7 @@ async def _finalize_user_request(
     if not update.message:
         return
     await update.message.reply_text(
-        f"Request <b>#{req_id}</b> ({summary}) has been submitted.",
+        f"Request <b>#{req_id}</b> ({summary}) has been submitted and is now in <b>⏳ Processing</b>.",
         reply_markup=user_main_keyboard(),
         parse_mode="HTML",
     )

@@ -30,7 +30,7 @@ def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start_handler))
-    app.add_handler(CallbackQueryHandler(callback_query_handler, pattern=r"^(pg|upg|req):"))
+    app.add_handler(CallbackQueryHandler(callback_query_handler, pattern=r"^(pg|upg|req|rej):"))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
 

@@ -23,6 +23,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS profile_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
+                da_id TEXT,
                 username TEXT,
                 current_tg_name TEXT,
                 edit_type TEXT NOT NULL,
@@ -34,6 +35,13 @@ def init_db():
                 updated_at TEXT NOT NULL
             )
         """)
+        # ቀድሞ ላለ contacts.db አዲሱን da_id column በሰላም መጨመር
+        cols = [
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(profile_requests)").fetchall()
+        ]
+        if "da_id" not in cols:
+            conn.execute("ALTER TABLE profile_requests ADD COLUMN da_id TEXT")
         conn.commit()
 
 
@@ -55,6 +63,7 @@ def create_profile_request(
     username: str | None,
     current_tg_name: str,
     edit_type: str,
+    da_id: str | None = None,
     requested_name: str | None = None,
     photo_file_id: str | None = None,
 ) -> int:
@@ -62,12 +71,13 @@ def create_profile_request(
     with get_connection() as conn:
         cur = conn.execute("""
             INSERT INTO profile_requests (
-                user_id, username, current_tg_name, edit_type,
+                user_id, da_id, username, current_tg_name, edit_type,
                 requested_name, photo_file_id, status, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)
         """, (
             user_id,
+            da_id,
             username,
             current_tg_name,
             edit_type,
@@ -98,6 +108,19 @@ def get_requests_page(status: str, page: int = 1, page_size: int = 5):
             ORDER BY id DESC
             LIMIT ? OFFSET ?
         """, (status, page_size, offset)).fetchall()
+
+
+def get_oldest_request_by_status(status: str):
+    with get_connection() as conn:
+        return conn.execute(
+            """
+            SELECT * FROM profile_requests
+            WHERE status = ?
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (status,),
+        ).fetchone()
 
 
 def count_user_requests_by_statuses(user_id: int, statuses: list[str]) -> int:
@@ -163,6 +186,17 @@ def approve_request(req_id: int, admin_note: str | None = None):
         conn.execute("""
             UPDATE profile_requests
             SET status = 'approved', admin_note = ?, updated_at = ?
+            WHERE id = ?
+        """, (admin_note, now, req_id))
+        conn.commit()
+
+
+def reject_request(req_id: int, admin_note: str | None = None):
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE profile_requests
+            SET status = 'rejected', admin_note = ?, updated_at = ?
             WHERE id = ?
         """, (admin_note, now, req_id))
         conn.commit()

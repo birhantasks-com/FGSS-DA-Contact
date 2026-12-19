@@ -11,7 +11,7 @@ NUMBER_EMOJIS = ["1⃣", "2⃣", "3⃣", "4⃣", "5⃣"]
 def user_main_keyboard() -> ReplyKeyboardMarkup:
     keyboard = [
         [KeyboardButton("⏳ Processing"), KeyboardButton("✅ Approved")],
-        [KeyboardButton("👨‍🎓 Edit Profile")],
+        [KeyboardButton("👨‍🎓 Edit Profile"), KeyboardButton("❌ Rejected")],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
@@ -19,15 +19,15 @@ def user_main_keyboard() -> ReplyKeyboardMarkup:
 def edit_profile_keyboard() -> ReplyKeyboardMarkup:
     keyboard = [
         [KeyboardButton("🖼️ Picture"), KeyboardButton("👾 Name")],
-        [KeyboardButton("🔙 Back")],
+        [KeyboardButton("🍶 Both"), KeyboardButton("🔙 Back")],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 
 def admin_main_keyboard() -> ReplyKeyboardMarkup:
     keyboard = [
-        [KeyboardButton("💬 New Message"), KeyboardButton("⏳ Processing Message")],
-        [KeyboardButton("✅ Approved Message")],
+        [KeyboardButton("💬 New Message"), KeyboardButton("✅ Approved Message")],
+        [KeyboardButton("❌ Rejected Message")],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
@@ -110,19 +110,22 @@ def user_page_inline_keyboard(
 
 
 def admin_request_inline_keyboard(req_id: int, status: str) -> InlineKeyboardMarkup | None:
-    buttons = []
-    if status == "new":
-        buttons.append(
-            InlineKeyboardButton("⏳ Processing", callback_data=f"req:processing:{req_id}")
-        )
-        buttons.append(
-            InlineKeyboardButton("✅ Approve", callback_data=f"req:approve:{req_id}")
-        )
-    elif status == "processing":
-        buttons.append(
-            InlineKeyboardButton("✅ Approve", callback_data=f"req:approve:{req_id}")
-        )
+    if status in ("new", "processing"):
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ Approved", callback_data=f"req:approve:{req_id}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"req:reject:{req_id}"),
+            ],
+            [
+                InlineKeyboardButton("🔙 Back", callback_data="req:back:0"),
+            ],
+        ])
+    return None
 
-    if not buttons:
-        return None
-    return InlineKeyboardMarkup([buttons])
+def reject_confirm_inline_keyboard(req_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Confirm", callback_data=f"rej:confirm:{req_id}"),
+            InlineKeyboardButton("❌ Cancel", callback_data=f"rej:cancel:{req_id}"),
+        ]
+    ])
